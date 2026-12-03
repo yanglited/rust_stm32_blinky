@@ -4,50 +4,52 @@
 mod blink_schedule;
 mod button;
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use blink_schedule::BlinkSchedule;
 use button::UserButton;
-use cortex_m_rt::entry;
-use panic_halt as _;
-use stm32l4xx_hal::{delay::Delay, pac, prelude::*};
+use defmt::info;
+use embassy_executor::Spawner;
+use embassy_stm32::exti::{self, ExtiInput};
+use embassy_stm32::gpio::{Level, Output, Pull, Speed};
+use embassy_stm32::{bind_interrupts, interrupt};
+use embassy_time::Timer;
+use {defmt_rtt as _, panic_probe as _};
 
-/// How often the main loop wakes up to check the button.
-const POLL_INTERVAL_MS: u32 = 10;
+bind_interrupts!(struct Irqs {
+    EXTI15_10 => exti::InterruptHandler<interrupt::typelevel::EXTI15_10>;
+});
 
-#[entry]
-fn main() -> ! {
-    let core = cortex_m::Peripherals::take().unwrap();
-    let dp = pac::Peripherals::take().unwrap();
+/// Current blink time: written on each button press, read by the blink task.
+static BLINK_MS: AtomicU32 = AtomicU32::new(BlinkSchedule::new().blink_ms());
 
-    let mut flash = dp.FLASH.constrain();
-    let mut rcc = dp.RCC.constrain();
-    let mut pwr = dp.PWR.constrain(&mut rcc.apb1r1);
-    let clocks = rcc.cfgr.freeze(&mut flash.acr, &mut pwr);
+#[embassy_executor::main]
+async fn main(spawner: Spawner) {
+    let p = embassy_stm32::init(Default::default());
 
-    let mut gpioa = dp.GPIOA.split(&mut rcc.ahb2);
-    let mut gpioc = dp.GPIOC.split(&mut rcc.ahb2);
+    let led = Output::new(p.PA5, Level::Low, Speed::Low);
+    // The board has an external pull-up on PC13, so no internal pull is needed.
+    let button = UserButton::new(ExtiInput::new(p.PC13, p.EXTI13, Pull::None, Irqs));
 
-    let mut led = gpioa
-        .pa5
-        .into_push_pull_output(&mut gpioa.moder, &mut gpioa.otyper);
-    let mut button = UserButton::new(
-        gpioc
-            .pc13
-            .into_floating_input(&mut gpioc.moder, &mut gpioc.pupdr),
-    );
-    let mut delay = Delay::new(core.SYST, clocks);
+    spawner.spawn(blink(led).unwrap());
+    change_blink_time_on_each_press(button).await;
+}
 
-    let mut schedule = BlinkSchedule::new();
-    let mut ms_since_toggle = 0;
-
+#[embassy_executor::task]
+async fn blink(mut led: Output<'static>) {
     loop {
-        if button.was_just_pressed() {
-            schedule.advance();
-        }
-        if ms_since_toggle >= schedule.blink_ms() {
-            led.toggle();
-            ms_since_toggle = 0;
-        }
-        delay.delay_ms(POLL_INTERVAL_MS);
-        ms_since_toggle += POLL_INTERVAL_MS;
+        led.toggle();
+        Timer::after_millis(BLINK_MS.load(Ordering::Relaxed).into()).await;
+    }
+}
+
+async fn change_blink_time_on_each_press(mut button: UserButton<'static>) -> ! {
+    let mut schedule = BlinkSchedule::new();
+    info!("blink time: {} ms", schedule.blink_ms());
+    loop {
+        button.wait_for_press().await;
+        schedule.advance();
+        BLINK_MS.store(schedule.blink_ms(), Ordering::Relaxed);
+        info!("button pressed, blink time: {} ms", schedule.blink_ms());
     }
 }

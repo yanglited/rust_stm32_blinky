@@ -1,6 +1,6 @@
 const BASE_BLINK_MS: u32 = 1000;
-/// Each button press moves one step: /2 three times, then x2 three times.
-const BLINK_DIVISORS: [u32; 6] = [1, 2, 4, 8, 4, 2];
+/// Each button press moves one step: /2 four times, then x2 four times.
+const BLINK_DIVISORS: [u32; 8] = [1, 2, 4, 8, 16, 8, 4, 2];
 
 /// Cycles the blink time through BASE_BLINK_MS / BLINK_DIVISORS.
 pub struct BlinkSchedule {
@@ -8,7 +8,7 @@ pub struct BlinkSchedule {
 }
 
 impl BlinkSchedule {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self { step: 0 }
     }
 
@@ -16,7 +16,7 @@ impl BlinkSchedule {
         self.step = (self.step + 1) % BLINK_DIVISORS.len();
     }
 
-    pub fn blink_ms(&self) -> u32 {
+    pub const fn blink_ms(&self) -> u32 {
         BASE_BLINK_MS / BLINK_DIVISORS[self.step]
     }
 }

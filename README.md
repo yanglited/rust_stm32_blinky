@@ -1,25 +1,45 @@
 # rust_stm32_blinky
 
-Bare-metal Rust blink demo for the **STM32 Nucleo-L476RG** board.
+Async embedded Rust blink demo for the **STM32 Nucleo-L476RG** board, built with
+[Embassy](https://embassy.dev).
 
 The green user LED (**LD2**, pin PA5) blinks, starting at 1 second on / 1 second off.
 Each press of the blue user button (**B1**, pin PC13) changes the blink time:
 
 ```
-1000 → 500 → 250 → 125 → 250 → 500 → 1000 ms → ...
+1000 → 500 → 250 → 125 → 62 → 125 → 250 → 500 → 1000 ms → ...
 ```
 
-That is, /2 three times, then x2 three times, and repeat.
+That is, /2 four times, then x2 four times, and repeat. (1000 / 16 is rounded down
+to 62 ms, because the times are whole milliseconds.)
+
+Two things run at the same time: an async task blinks the LED, and the main function
+sleeps until the button interrupt fires. The CPU sleeps whenever both are waiting.
+The board sends log messages such as `button pressed, blink time: 500 ms` to your
+terminal through the debug probe (defmt over RTT).
+
+## Dependencies
+
+| Crate | Purpose |
+|---|---|
+| `embassy-stm32` | Hardware layer (HAL) for all STM32 chips, selected here with the `stm32l476rg` feature; it implements `embedded-hal` 1.0 |
+| `embassy-executor` | Runs the async tasks |
+| `embassy-time` | Async timers (`Timer::after_millis`) |
+| `cortex-m`, `cortex-m-rt` | CPU support and the startup code, which provides the reset handler and the linker script |
+| `defmt`, `defmt-rtt` | Compact logging, sent through the debug probe |
+| `panic-probe` | On a panic, prints the message through defmt and stops |
 
 ## Project layout
 
 | File | Purpose |
 |---|---|
-| `src/main.rs` | Hardware setup and the main loop |
+| `src/main.rs` | Hardware setup, the blink task and the button handling |
 | `src/blink_schedule.rs` | The sequence of blink times |
-| `src/button.rs` | Reads the B1 button and detects each new press |
-| `memory.x` | Flash and RAM layout of the STM32L476RG, used by the linker |
-| `.cargo/config.toml` | Build target (`thumbv7em-none-eabihf`) and the `probe-rs` runner |
+| `src/button.rs` | Waits for a press of the B1 button (interrupt-driven, debounced) |
+| `.cargo/config.toml` | Build target (`thumbv7em-none-eabihf`), linker scripts, the `probe-rs` runner and the log level |
+
+There is no `memory.x`: the `memory-x` feature of `embassy-stm32` generates the flash and
+RAM layout for the selected chip.
 
 ## Hardware
 
@@ -106,19 +126,54 @@ All commands are run from the project folder.
 # Build only
 cargo build --release
 
-# Build, flash, reset the chip, then exit (recommended)
-cargo flash --release --chip STM32L476RGTx
-
-# Build, flash and stay attached to the chip; press Ctrl+C to detach
+# Build, flash and show the log output; press Ctrl+C to detach (recommended)
 cargo run --release
+
+# Build, flash, reset the chip, then exit (no log output)
+cargo flash --release --chip STM32L476RGTx --connect-under-reset
 ```
 
 The program stays in flash and starts on every power-up or press of the black **RESET**
 button (B2).
 
 While the debugger is connected, the **LD1 (COM)** LED alternates red and green. This
-is normal. `cargo run` keeps the connection open, waiting for log output from the chip,
-so it does not exit by itself.
+is normal. `cargo run` keeps the connection open to show log output, so it does not
+exit by itself.
+
+## Viewing logs
+
+The `info!` messages in the code are shown by `cargo run`, in the same terminal:
+
+```bash
+cargo run --release
+```
+
+Example output (the exact format may vary):
+
+```
+0.000000 [INFO ] blink time: 1000 ms
+3.214577 [INFO ] button pressed, blink time: 500 ms
+```
+
+The number at the start of each line is seconds since the chip started.
+
+**How it works:**
+- `info!` uses [defmt](https://defmt.ferrous-systems.com), which sends only a short ID
+  plus the values. The message text stays in the program file on your PC.
+- The data goes over the same USB cable, using **RTT**: the chip writes it to a buffer
+  in its RAM, and probe-rs reads the buffer through the ST-LINK.
+- probe-rs looks up each ID in the program file and prints the full message.
+
+**Notes:**
+- `cargo flash` shows no logs, because it disconnects right after flashing.
+- To watch a program that is already running, without flashing it again:
+  ```bash
+  probe-rs attach --chip STM32L476RGTx target/thumbv7em-none-eabihf/release/rust_stm32_blinky
+  ```
+  If it fails to connect, add `--connect-under-reset`. This restarts the program.
+- The log level is set by `DEFMT_LOG` in `.cargo/config.toml`. Change it to `debug` or
+  `trace` to also see Embassy's internal messages. The level is applied at compile time,
+  so rebuild after changing it.
 
 ## Troubleshooting
 
@@ -127,5 +182,6 @@ so it does not exit by itself.
 | `probe-rs: command not found` | Add `~/.cargo/bin` to your `PATH`. Don't use `sudo probe-rs`: `sudo` doesn't search your `PATH`. |
 | Probe listed as `(inaccessible)` | The udev rules are missing or not applied: see Setup, then replug the board. On Arch, check that the `plugdev` group exists (`getent group plugdev`). |
 | Check the rules file | `udevadm verify /etc/udev/rules.d/69-probe-rs.rules` should report `Success: 1`. |
+| `JtagNoDeviceConnected` or `SwdDpWait` when flashing | The probe works but the running program blocks the debug connection. Add `--connect-under-reset`: the `cargo run` runner already uses it. As a fallback, hold the black RESET button, start flashing, and release it when "Flashing" appears. |
 | Probe not listed at all | Try another cable; it may be charge-only. Watch `dmesg -w` while plugging the board in. |
 | probe-rs warns the ST-LINK firmware is old | Update it with ST's ST-LINK upgrade tool (`stsw-link007`) or STM32CubeProgrammer. |
